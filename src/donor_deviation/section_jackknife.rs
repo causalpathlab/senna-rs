@@ -8,7 +8,7 @@
 //! variance.
 //!
 //! A refit is exact but cheap: the same FISTA, on the loss with the
-//! section's units left out (`contrast_fit::LeftOutSection`), started from
+//! section's units left out (`gathered_fit::FitSpec::left_out`), started from
 //! the full fit, which differs from the refit's optimum by one section's
 //! worth of data. The problem is convex, so the start changes the
 //! iterations, not the answer. This is how pinto's `lra` region jackknife refits
@@ -23,13 +23,15 @@
 //! replicates are not wholly free of it and the variance can come out a
 //! little small.
 
-use super::contrast_fit::{
-    fit_deviation_of_gene, ContrastFitSettings, ContrastSetsOfGene, FitOfGene, LeftOutSection,
-    UnitStates,
-};
+use super::contrast_fit::{ContrastFitSettings, FitOfGene};
+#[cfg(test)]
+use super::contrast_fit::{ContrastSetsOfGene, UnitStates};
+use super::gathered_fit::{fit_together, FitSpec, GatheredSets};
 
+#[cfg(test)]
 /// The gene's deviation without each section in turn (section index
-/// order), each refitted from its full fit `deviation`.
+/// order), each refitted from its full fit `deviation`, all together on the
+/// gene's gathered members (`gathered_fit::fit_together`).
 pub fn deviation_without_each_section(
     deviation: &[f32],
     sets: &ContrastSetsOfGene,
@@ -38,18 +40,22 @@ pub fn deviation_without_each_section(
     number_of_sections: usize,
     settings: &ContrastFitSettings,
 ) -> Vec<FitOfGene> {
-    (0..number_of_sections)
-        .map(|left_out_section| {
-            fit_deviation_of_gene(
-                sets,
-                states,
-                Some(deviation),
-                Some(&LeftOutSection {
-                    section_index_of_unit,
-                    left_out_section,
-                }),
-                settings,
-            )
+    let gathered = GatheredSets::new(sets, states, Some(section_index_of_unit));
+    refits_on(&gathered, deviation, number_of_sections, settings)
+}
+
+/// [`deviation_without_each_section`] on members gathered already.
+pub fn refits_on(
+    gathered: &GatheredSets,
+    deviation: &[f32],
+    number_of_sections: usize,
+    settings: &ContrastFitSettings,
+) -> Vec<FitOfGene> {
+    let specs = (0..number_of_sections)
+        .map(|left_out| FitSpec {
+            left_out: Some(left_out as u32),
+            start: deviation.to_vec(),
         })
-        .collect()
+        .collect();
+    fit_together(gathered, specs, settings)
 }

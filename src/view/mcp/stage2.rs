@@ -145,9 +145,11 @@ pub(super) fn donor_deviation_task(a: &DonorDeviationCall, flags: &[String], out
     use crate::donor_deviation::outputs::{table_path, TABLES};
     let made = TABLES.map(|t| (t, table_path(out, t).into()));
     Task {
+        // Recorded in the run wherever `out` is, so the view takes it up.
         argv: Argv::new("donor-deviation")
             .flag("--from", Some(&a.from))
             .flag("-o", Some(out))
+            .switch("--record", true)
             .rest(flags),
         made: made.to_vec(),
         summary: format!("senna donor-deviation of {}", a.from),

@@ -42,6 +42,7 @@
 mod batched_contrast_fit;
 mod contrast_fit;
 mod fit_genes;
+mod gathered_fit;
 mod inputs;
 mod matched_other_donor_units;
 pub(crate) mod outputs;
@@ -101,6 +102,16 @@ pub struct DonorDeviationArgs {
         help = "Stage-1 run (its .senna.json or prefix) whose cell embedding is held fixed"
     )]
     pub from: Box<str>,
+
+    #[arg(
+        long,
+        help = "Record the tables in the run's manifest even with -o outside its directory",
+        long_help = "Record the tables in the stage-1 run's manifest, so the view takes them\n\
+                     up, even when -o is outside the run's directory. Without it they are\n\
+                     recorded only beside the run, as layout and clustering record theirs,\n\
+                     and a run elsewhere is left as it was."
+    )]
+    pub record: bool,
 
     #[arg(
         long,
@@ -326,10 +337,21 @@ pub fn run_donor_deviation(args: &DonorDeviationArgs) -> anyhow::Result<()> {
         number_of_samples,
         anchor_samples.len(),
     )?;
-    // The tables are written: a manifest that cannot be changed (read-only,
-    // say) costs the viewer its link to them, not the run.
-    if let Err(e) = outputs::record_in_stage1_manifest(&args.from, &out) {
-        warn!("stage 2 is written but not recorded in {}: {e}", args.from);
+    // The tables are written. They are recorded in the stage-1 run beside
+    // it (as layout and clustering record theirs) or when asked (--record,
+    // as MCP's run_donor_deviation asks). A manifest that cannot be changed
+    // (read-only, say) costs the viewer its link to them, not the run.
+    let manifest = senna::run_manifest::manifest_path_for(&args.from);
+    if args.record || senna::run_manifest::outputs_beside(std::path::Path::new(&manifest), &out) {
+        if let Err(e) = outputs::record_in_stage1_manifest(&args.from, &out) {
+            warn!("stage 2 is written but not recorded in {}: {e}", args.from);
+        }
+    } else {
+        warn!(
+            "stage 2 is not recorded in {}: any stage 2 it records is an earlier one; pass \
+             --record to record these",
+            args.from
+        );
     }
     Ok(())
 }

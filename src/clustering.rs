@@ -381,11 +381,10 @@ pub fn run_clustering(args: &ClusteringArgs) -> anyhow::Result<()> {
 
     info!("Wrote cluster assignments to {output_file}");
 
-    if let Some(from) = args
-        .from
-        .as_deref()
-        .filter(|from| outputs_beside_run(from, &out))
-    {
+    if let Some(from) = args.from.as_deref().filter(|from| {
+        let manifest = senna::run_manifest::manifest_path_for(from);
+        senna::run_manifest::outputs_beside_run(Path::new(&manifest), &out)
+    }) {
         update_manifest_cluster_path(from, &output_file, args.target)?;
     }
 
@@ -418,17 +417,6 @@ fn run_cell_table(from: &str) -> anyhow::Result<String> {
     Ok(senna::run_manifest::resolve(&dir, rel)
         .to_string_lossy()
         .into_owned())
-}
-
-/// Whether `out` sits beside the run `from` names, so its manifest records
-/// the clusters; with `--out` elsewhere the run is left as it was.
-fn outputs_beside_run(from: &str, out: &str) -> bool {
-    let manifest = senna::run_manifest::manifest_path_for(from);
-    let beside = senna::run_manifest::outputs_beside(Path::new(&manifest), out);
-    if !beside {
-        info!("--out {out} is outside the run's directory: {manifest} is left as it was");
-    }
-    beside
 }
 
 /// Update the run manifest in place with the cluster parquet path. Path is
