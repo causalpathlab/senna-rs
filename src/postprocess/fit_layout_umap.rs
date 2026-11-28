@@ -5,17 +5,12 @@
 //! then placed by Nyström from its nearest PBs.
 //!
 //! `--target features` takes the same route over the feature embedding
-//! (`feature_pb_layout`). `--joint` still lays out every point: the cells'
-//! and features' fuzzy kNN graph by SGD from a PCA(2) start.
+//! (`feature_pb_layout`); `--joint` lays out cells and features together
+//! on PBs of their joint graph, as every PB layout does.
 
-use super::fit_layout_common::{
-    cell_table, finalize_viz, preprocess_layout_data, resolve_inputs, write_cell_layout, CellTable,
-    LayoutCommonArgs, OutlierCut, ResolvedViz,
-};
-use super::fit_layout_features::{feature_pb_layout, read_coembedding, LayoutTarget};
-use legume_numeric::matrix::layout::{
-    joint_umap_layout_2d_of_columns, umap_layout_2d_on_graph, UmapLayoutArgs,
-};
+use super::fit_layout_common::LayoutCommonArgs;
+use super::fit_layout_graph::lay_out_pbs;
+use legume_numeric::matrix::layout::{umap_layout_2d_on_graph, UmapLayoutArgs};
 use legume_numeric::matrix::umap::{Umap, MIN_DIST, SPREAD};
 use senna::embed_common::*;
 
@@ -62,107 +57,22 @@ pub struct LayoutUmapArgs {
         help = "UMAP's spread: the scale of the map's distances (see --umap-min-dist)"
     )]
     umap_spread: Option<f32>,
-
-    #[arg(
-        long,
-        help = "Lay out cells and features together, as the `joint` method",
-        long_help = "Lay out cells and features in one map, recorded as the `joint` method.\n\
-                     For runs whose cells and features share one embedding (bge, simba,\n\
-                     resolve-embedding-space) and that wrote a feature co-embedding.\n\
-                     One t-UMAP runs over cells and features together: a kNN over all of\n\
-                     them, plus each feature's nearest cells, so features sit among the\n\
-                     cells they belong to and pull on them, rather than being placed on a\n\
-                     finished cell map. `senna view` shows it as another layout method."
-    )]
-    joint: bool,
 }
 
 pub fn fit_layout_umap(args: &LayoutUmapArgs) -> anyhow::Result<()> {
     // First, so a bad kernel is refused before the run is read.
     let params = args.umap_layout_args()?;
-    if args.common.target == LayoutTarget::Features {
-        anyhow::ensure!(
-            !args.joint,
-            "--joint lays out cells and features together; drop --target features for it"
+    lay_out_pbs(&args.common, "umap", true, |pbs, e| {
+        let n = pbs.n_pb();
+        let umap = params.umap(n);
+        info!(
+            "UMAP SGD on the PB graph: {n} PBs (epochs={}) ...",
+            umap.n_epochs
         );
-        return feature_pb_layout(&args.common, "umap", |pbs| {
-            let n = pbs.n_pb();
-            Ok(umap_layout_2d_on_graph(n, &pbs.pb_edges, &params.umap(n)))
-        });
-    }
-    let mut resolved = resolve_inputs(&args.common)?;
-    if args.joint {
-        // Before any layout work: only an embedding run lays out directly.
-        let kind = resolved.manifest.kind;
-        anyhow::ensure!(
-            kind.cell_space() == senna::run_manifest::CellSpace::Embedding,
-            "--joint needs a run whose cells and features share one embedding \
-             (bge, simba, resolve-embedding-space), not a `{kind}` run"
-        );
-        anyhow::ensure!(
-            !matches!(args.common.drop_outliers, OutlierCut::Mads(_)),
-            "--drop-outliers is for PB layouts; --joint lays out every cell"
-        );
-        let prep = cell_table(&args.common, &resolved)?;
-        fit_layout_joint(args, &params, &mut resolved, &prep)
-    } else {
-        fit_cell_layout_umap(args, &params, &mut resolved)
-    }
-}
-
-/// `--joint`: cells and the feature co-embedding in one t-UMAP, written as
-/// the `joint` method (cells, and features on that same map).
-fn fit_layout_joint(
-    args: &LayoutUmapArgs,
-    params: &UmapLayoutArgs,
-    resolved: &mut ResolvedViz,
-    prep: &CellTable,
-) -> anyhow::Result<()> {
-    let (names, coembed_dh) = read_coembedding(
-        &resolved.manifest,
-        &resolved.manifest_path,
-        prep.cells_kn.nrows(),
-    )?
-    .ok_or_else(|| {
-        anyhow::anyhow!(
-            "--joint needs the run's feature co-embedding (outputs.feature_coembedding), \
-             in the cells' space; this run has none"
-        )
-    })?;
-    info!(
-        "UMAP joint mode: {} cells + {} features",
-        prep.cells_kn.ncols(),
-        names.len()
-    );
-    let (cell_coords, feature_coords) =
-        joint_umap_layout_2d_of_columns(&prep.cells_kn, &coembed_dh.transpose(), params)?;
-    write_cell_layout(
-        &args.common,
-        resolved,
-        prep,
-        &cell_coords,
-        "joint",
-        Some((&names, &feature_coords)),
-    )
-}
-
-/// t-UMAP of the run's PBs on the graph between them, then every cell
-/// placed by Nyström; written as the PB layouts write theirs.
-fn fit_cell_layout_umap(
-    args: &LayoutUmapArgs,
-    params: &UmapLayoutArgs,
-    resolved: &mut ResolvedViz,
-) -> anyhow::Result<()> {
-    let prep = preprocess_layout_data(&args.common, resolved)?;
-    let n = prep.pbs.n_pb();
-    let umap = params.umap(n);
-    info!(
-        "UMAP SGD on the PB graph: {n} PBs (epochs={}) ...",
-        umap.n_epochs
-    );
-    let pb_coords = umap_layout_2d_on_graph(n, &prep.pbs.pb_edges, &umap);
-    info!("UMAP done");
-    finalize_viz(&args.common, resolved, &prep, &pb_coords, "umap")
+        let coords = umap_layout_2d_on_graph(n, e, &umap);
+        info!("UMAP done");
+        Ok(coords)
+    })
 }
 
 impl LayoutUmapArgs {

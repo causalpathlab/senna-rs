@@ -251,8 +251,12 @@ pub(crate) fn load_feature_layout_input(
 pub(crate) fn feature_pb_layout(
     args: &LayoutCommonArgs,
     method: &str,
-    layout_pbs: impl FnOnce(&Coarsened) -> anyhow::Result<Mat>,
+    layout_pbs: impl FnOnce(&Coarsened, &[(usize, usize, f32)]) -> anyhow::Result<Mat>,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !args.joint,
+        "--joint lays out cells and features together; drop --target features for it"
+    );
     let ignored = cell_only_flags_given(args);
     anyhow::ensure!(
         ignored.is_empty(),
@@ -269,7 +273,8 @@ pub(crate) fn feature_pb_layout(
         pbs.n_pb(),
         pbs.pb_edges.len()
     );
-    let pb_coords = layout_pbs(&pbs)?;
+    let edges = super::backbone::backbone_edges(args, &pbs, method)?;
+    let pb_coords = layout_pbs(&pbs, &edges)?;
     let coords = pbs.place_cells(
         &input.feat_kn,
         &pb_coords,

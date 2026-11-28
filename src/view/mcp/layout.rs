@@ -47,14 +47,28 @@ struct LayoutArgs {
     method: String,
     #[serde(default)]
     target: LayoutTarget,
+    /// Cells and the run's co-embedded features together.
+    #[serde(default)]
+    joint: bool,
     #[serde(default)]
     flags: Map<String, Value>,
 }
 
 /// `senna layout {method} …` as `view_open` lays out the run `t`, with
 /// the flags given.
-fn layout_task(a: &LayoutArgs, t: &Target) -> Result<Task> {
-    let step = a.target.step();
+/// Also the map it makes: the method, or `{method}_joint`.
+fn layout_task(a: &LayoutArgs, t: &Target) -> Result<(Task, String)> {
+    // Cells and features together is its own step: it passes --joint and
+    // names what it makes `{method}_joint`.
+    ensure!(
+        !(a.joint && matches!(a.target, LayoutTarget::Features)),
+        "joint lays out cells and features together; leave target at cells"
+    );
+    let step = if a.joint {
+        Step::JointLayout
+    } else {
+        a.target.step()
+    };
     one_of(&a.method, step.settings())
         .with_context(|| format!("senna's {} methods", step.label()))?;
     let flags = flags::words(&format!("layout {}", a.method), &a.flags)?;
@@ -68,11 +82,15 @@ fn layout_task(a: &LayoutArgs, t: &Target) -> Result<Task> {
         umap.umap_layout_args()?;
     }
     let made = step.outputs(t, &a.method).remove(0);
-    Ok(Task {
+    let map = step
+        .shows(&a.method)
+        .map_or_else(|| a.method.clone(), |(m, _)| m);
+    let task = Task {
         argv,
         made: vec![("coords", made.into())],
-        summary: format!("senna layout {} of {}", a.method, a.run),
-    })
+        summary: format!("senna layout {map} of {}", a.run),
+    };
+    Ok((task, map))
 }
 
 /// The run laid out again with the flags given, replacing that method's
@@ -82,7 +100,7 @@ fn layout_task(a: &LayoutArgs, t: &Target) -> Result<Task> {
 /// gets no row in results/INDEX.tsv (legume-mcp records no step that
 /// replaces its outputs).
 fn run_layout(a: LayoutArgs, cx: &Call, why: Option<&Why>) -> Result<Vec<Content>> {
-    let task = layout_task(&a, &Target::load(&a.run)?)?;
+    let (task, map) = layout_task(&a, &Target::load(&a.run)?)?;
     let outputs = task.outputs();
     cx.ensure_free(&outputs)?;
     task.run(false, cx, why)?;
@@ -93,7 +111,7 @@ fn run_layout(a: LayoutArgs, cx: &Call, why: Option<&Why>) -> Result<Vec<Content
     );
     let mut done = task.named();
     done["ran"] = json!(true);
-    done["note"] = json!(format!("view_open the run with map {} to see it", a.method));
+    done["note"] = json!(format!("view_open the run with map {map} to see it"));
     Ok(vec![Content::Json(done)])
 }
 
@@ -112,8 +130,12 @@ pub(super) fn specs() -> Vec<ToolSpec> {
              0.5, \"knn\": 30}}; umap-min-dist and umap-spread are umap-learn's min_dist and \
              spread, the first in [0, spread] [defaults {MIN_DIST} and {SPREAD} when the other \
              is given], and with neither the layout is t-UMAP). Writes \
-             {{run}}.{{method}}.cell_coords.parquet (or feature_coords). Always runs. Then \
-             view_open the run with that map to see it."
+             {{run}}.{{method}}.cell_coords.parquet (or feature_coords). joint lays out \
+             cells and the run's co-embedded features together (bge, simba), written as \
+             {{method}}_joint; flags {{\"backbone\": 0.25}} lay the PBs \
+             out on a DSE backbone keeping that share of the PB graph's edges, which \
+             diffusion and phate use by default ({{\"no-backbone\": true}} turns it off). \
+             Always runs. Then view_open the run with that map to see it."
         ),
         json!({
             "type": "object",
@@ -121,6 +143,7 @@ pub(super) fn specs() -> Vec<ToolSpec> {
                 "run": {"type": "string", "description": "Run manifest ({out}.senna.json)"},
                 "method": {"enum": Step::CellLayout.settings(), "description": format!("Layout method; the feature embedding takes {features}")},
                 "target": {"enum": ["cells", "features"], "description": "Lay out the cells, or the feature embedding on its own [default: cells]"},
+                "joint": {"type": "boolean", "description": "Lay out cells and the run's co-embedded features together, as {method}_joint (cells only) [default: false]"},
                 "flags": flags::property("senna layout {method}", r#"{"umap-min-dist": 0.5, "knn": 30}"#),
             },
             "required": ["run", "method"],

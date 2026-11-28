@@ -6,10 +6,8 @@
 //! The root is one end of the graph's longest path for now; a run that
 //! knows its root (a lineage's start) can give it later.
 
-use super::fit_layout_common::{
-    finalize_viz, preprocess_layout_data, resolve_inputs, LayoutCommonArgs,
-};
-use super::fit_layout_features::LayoutTarget;
+use super::fit_layout_common::LayoutCommonArgs;
+use super::fit_layout_graph::lay_out_pbs;
 use legume_numeric::matrix::layout::sugiyama_layout_2d_on_graph;
 use senna::embed_common::*;
 
@@ -20,13 +18,7 @@ pub struct LayoutSugiyamaArgs {
 }
 
 pub fn fit_layout_sugiyama(args: &LayoutSugiyamaArgs) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        args.common.target == LayoutTarget::Cells,
-        "`layout sugiyama` lays out cells only; use `layout umap`, `layout phate` or `layout tsne` \
-         with --target features"
-    );
-    let mut resolved = resolve_inputs(&args.common)?;
-    let prep = preprocess_layout_data(&args.common, &resolved)?;
-    let pb_coords = sugiyama_layout_2d_on_graph(prep.pbs.n_pb(), &prep.pbs.pb_edges, None);
-    finalize_viz(&args.common, &mut resolved, &prep, &pb_coords, "sugiyama")
+    lay_out_pbs(&args.common, "sugiyama", false, |pbs, e| {
+        Ok(sugiyama_layout_2d_on_graph(pbs.n_pb(), e, None))
+    })
 }
