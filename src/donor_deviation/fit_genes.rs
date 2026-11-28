@@ -1,7 +1,7 @@
 //! Fitting every gene, with its section jackknife, in one of two ways:
 //!
 //! * `fit_genes_on_cpu_threads` (`--device cpu`): one gene per rayon task,
-//!   `contrast_fit` and `section_jackknife` on the CPU;
+//!   `gathered_fit` (with `section_jackknife`) on the CPU;
 //! * `fit_genes_in_blocks` (`--device cuda` or `metal`): blocks of genes on
 //!   a candle device, `batched_contrast_fit`, the block size taken from the
 //!   device's free memory.
@@ -10,11 +10,10 @@
 //! pooled counts on each unit, divided by its same-section factor.
 
 use super::batched_contrast_fit::{fit_block_of_genes, SharedContrastTensors};
-use super::contrast_fit::{
-    contrast_sets_of_gene, fit_deviation_of_gene, ContrastFitSettings, UnitStates,
-};
+use super::contrast_fit::{contrast_sets_of_gene, ContrastFitSettings, UnitStates};
+use super::gathered_fit::{fit_gene, GatheredSets};
 use super::matched_other_donor_units::MatchedOtherDonorUnits;
-use super::{same_section_gene_factor, section_jackknife, IndexedSections};
+use super::{same_section_gene_factor, IndexedSections};
 use indicatif::ParallelProgressIterator;
 use rayon::prelude::*;
 
@@ -144,15 +143,11 @@ pub(super) fn fit_genes_on_cpu_threads(
                     inputs.matched,
                 );
                 clear_activity_of_gene(nonzero_units, scratch);
-                let full_fit = fit_deviation_of_gene(&sets, states, None, None, settings);
-                let refits = section_jackknife::deviation_without_each_section(
-                    &full_fit.deviation,
-                    &sets,
-                    states,
-                    &inputs.sections.section_index_of_unit,
-                    inputs.sections.section_names.len(),
-                    settings,
-                );
+                // The gene's members gathered once, for its full fit and refits.
+                let gathered =
+                    GatheredSets::new(&sets, states, Some(&inputs.sections.section_index_of_unit));
+                let (full_fit, refits) =
+                    fit_gene(&gathered, inputs.sections.section_names.len(), settings);
                 let fits_at_iteration_cap = std::iter::once(&full_fit)
                     .chain(&refits)
                     .filter(|fit| fit.reached_iteration_cap)

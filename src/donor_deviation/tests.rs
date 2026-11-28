@@ -564,3 +564,174 @@ fn stage_2_is_recorded_in_the_stage_1_manifest_relative_to_it() {
         Some("s2.donor_deviation.json")
     );
 }
+
+/// The step's curvature bound, the activity-weighted mean over sets of each
+/// set's largest squared norm, is at least the smooth loss's largest
+/// curvature (the top eigenvalue of a finite-difference Hessian), for the
+/// full fit and for one without a section.
+#[test]
+fn the_weighted_curvature_bound_covers_the_loss_s_hessian() {
+    let (coordinates, donors, _) = units_on_a_line(3, 5);
+    let matched = matched_at_same_state(3, 5);
+    let sections = two_sections_per_donor(3, 5);
+    let activity: Vec<f32> = (0..15).map(|p| 1.0 + (p % 4) as f32).collect();
+    let anchors: Vec<u32> = (0..15).collect();
+    let sets = contrast_sets_of_gene(&activity, &anchors, &matched);
+    let states = UnitStates {
+        state_coordinates: &coordinates,
+        coordinates_per_unit: 2,
+        donor_index_of_unit: &donors,
+        number_of_donors: 3,
+    };
+    let gathered = super::gathered_fit::GatheredSets::new(&sets, &states, Some(&sections));
+    let at = vec![0.3, -0.2, 0.1, 0.5, -0.4, 0.2];
+    for left_out in [None, Some(3usize)] {
+        let section = left_out.map(|s| LeftOutSection {
+            section_index_of_unit: &sections,
+            left_out_section: s,
+        });
+        let gradient_at = |x: &[f32]| {
+            let mut g = vec![0f32; 6];
+            contrast_loss_and_gradient(x, &sets, &states, section.as_ref(), &mut g);
+            g
+        };
+        let h = 1e-3;
+        let hessian = nalgebra::DMatrix::<f64>::from_fn(6, 6, |i, j| {
+            let (mut up, mut down) = (at.clone(), at.clone());
+            up[j] += h;
+            down[j] -= h;
+            f64::from(gradient_at(&up)[i] - gradient_at(&down)[i]) / (2.0 * f64::from(h))
+        });
+        let symmetric = (&hessian + hessian.transpose()) * 0.5;
+        let top = symmetric
+            .symmetric_eigen()
+            .eigenvalues
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        let (_, _, bound) = gathered.kept_activity_and_bound(left_out.map(|s| s as u32));
+        assert!(
+            f64::from(bound) >= top - 1e-3,
+            "bound {bound} below the Hessian's top eigenvalue {top}"
+        );
+    }
+}
+
+/// Fits run together land where each run alone does.
+#[test]
+fn fits_run_together_land_where_each_alone_does() {
+    let (coordinates, donors, state) = units_on_a_line(3, 20);
+    let matched = matched_at_same_state(3, 20);
+    let sections = two_sections_per_donor(3, 20);
+    let activity: Vec<f32> = (0..60)
+        .map(|p| {
+            if p / 20 == 2 && state[p] > 0.5 {
+                5.0
+            } else {
+                1.0
+            }
+        })
+        .collect();
+    let anchors: Vec<u32> = (0..60).collect();
+    let sets = contrast_sets_of_gene(&activity, &anchors, &matched);
+    let states = UnitStates {
+        state_coordinates: &coordinates,
+        coordinates_per_unit: 2,
+        donor_index_of_unit: &donors,
+        number_of_donors: 3,
+    };
+    let settings = ContrastFitSettings {
+        group_lasso_penalty: 0.01,
+        max_iterations: 5000,
+        gradient_mapping_tolerance: 1e-6,
+    };
+    let full = fit_deviation_of_gene(&sets, &states, None, None, &settings).deviation;
+    let together = super::section_jackknife::deviation_without_each_section(
+        &full, &sets, &states, &sections, 6, &settings,
+    );
+    for (s, fit) in together.iter().enumerate() {
+        let alone = fit_deviation_of_gene(
+            &sets,
+            &states,
+            Some(&full),
+            Some(&LeftOutSection {
+                section_index_of_unit: &sections,
+                left_out_section: s,
+            }),
+            &settings,
+        );
+        assert!(!fit.reached_iteration_cap && !alone.reached_iteration_cap);
+        for (a, b) in fit.deviation.iter().zip(&alone.deviation) {
+            assert!((a - b).abs() < 1e-4, "section {s}: {a} vs {b}");
+        }
+    }
+}
+
+/// The fitted optimum is stationary under the reference loss: its proximal
+/// gradient mapping, with the reference gradient, is near 0, for the full
+/// fit and a refit without a section.
+#[test]
+fn the_fitted_optimum_is_stationary_under_the_reference_gradient() {
+    let (coordinates, donors, state) = units_on_a_line(3, 20);
+    let matched = matched_at_same_state(3, 20);
+    let sections = two_sections_per_donor(3, 20);
+    let activity: Vec<f32> = (0..60)
+        .map(|p| {
+            if p / 20 == 2 && state[p] > 0.5 {
+                5.0
+            } else {
+                1.0
+            }
+        })
+        .collect();
+    let anchors: Vec<u32> = (0..60).collect();
+    let sets = contrast_sets_of_gene(&activity, &anchors, &matched);
+    let states = UnitStates {
+        state_coordinates: &coordinates,
+        coordinates_per_unit: 2,
+        donor_index_of_unit: &donors,
+        number_of_donors: 3,
+    };
+    let settings = ContrastFitSettings {
+        group_lasso_penalty: 0.01,
+        max_iterations: 20000,
+        gradient_mapping_tolerance: 1e-6,
+    };
+    for left_out in [None, Some(2usize)] {
+        let section = left_out.map(|s| LeftOutSection {
+            section_index_of_unit: &sections,
+            left_out_section: s,
+        });
+        let fit = fit_deviation_of_gene(&sets, &states, None, section.as_ref(), &settings);
+        assert!(!fit.reached_iteration_cap);
+        let mut gradient = vec![0f32; 6];
+        contrast_loss_and_gradient(
+            &fit.deviation,
+            &sets,
+            &states,
+            section.as_ref(),
+            &mut gradient,
+        );
+        let step = 0.05f32;
+        let mut next: Vec<f32> = fit
+            .deviation
+            .iter()
+            .zip(&gradient)
+            .map(|(x, g)| x - step * g)
+            .collect();
+        shrink_each_donor_row_by_group_lasso(&mut next, 2, step * settings.group_lasso_penalty);
+        let mapping = fit
+            .deviation
+            .iter()
+            .zip(&next)
+            .map(|(x, n)| (x - n) * (x - n))
+            .sum::<f32>()
+            .sqrt()
+            / step;
+        assert!(mapping < 1e-4, "{left_out:?}: gradient mapping {mapping}");
+        assert!(
+            fit.deviation.iter().any(|x| x.abs() > 1e-3),
+            "a deviation was fitted"
+        );
+    }
+}

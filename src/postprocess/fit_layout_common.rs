@@ -329,12 +329,7 @@ impl ResolvedViz {
     /// the manifest's directory, so the run directory can move) and save it,
     /// when they sit beside the run ([`run_manifest::outputs_beside`]).
     fn record(&mut self, method: &str, written: &LayoutEntry) -> anyhow::Result<()> {
-        if !run_manifest::outputs_beside(&self.manifest_path, &self.out) {
-            info!(
-                "--out {} is outside the run's directory: {} is left as it was",
-                self.out,
-                self.manifest_path.display()
-            );
+        if !run_manifest::outputs_beside_run(&self.manifest_path, &self.out) {
             return Ok(());
         }
         record_cell_layout(&mut self.manifest, &self.manifest_path, method, written)

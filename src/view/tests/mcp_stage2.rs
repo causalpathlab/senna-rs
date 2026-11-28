@@ -19,6 +19,8 @@ fn donor_deviation_runs_on_the_run_and_names_its_gene_table_first() {
             "r.senna.json",
             "-o",
             "r.stage2",
+            // recorded in the run wherever the output goes, so the view finds it
+            "--record",
             "--donor-of-batch=donors.tsv",
             "--device=cuda"
         ]
@@ -35,6 +37,6 @@ fn donor_deviation_runs_on_the_run_and_names_its_gene_table_first() {
     let bare: DonorDeviationCall = parse(json!({"from": "r"})).unwrap();
     assert_eq!(
         donor_deviation_task(&bare, &[], "s2").argv,
-        ["donor-deviation", "--from", "r", "-o", "s2"]
+        ["donor-deviation", "--from", "r", "-o", "s2", "--record"]
     );
 }

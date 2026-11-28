@@ -22,8 +22,12 @@
 //!
 //! The problem is convex and separate for each gene; it is solved exactly
 //! (every member of every set, no sampled negatives) by FISTA with the
-//! group-lasso proximal step and a gradient-based momentum restart.
+//! group-lasso proximal step and a gradient-based momentum restart
+//! (`gathered_fit`, which runs a gene's fits together). The loss and
+//! gradient here are the reference those fits are checked against.
 
+#[cfg(test)]
+use super::gathered_fit::{fit_one, GatheredSets};
 use super::matched_other_donor_units::MatchedOtherDonorUnits;
 
 /// The members of every set with any activity of one gene.
@@ -37,6 +41,7 @@ pub struct ContrastSetsOfGene {
 }
 
 impl ContrastSetsOfGene {
+    #[cfg(test)]
     pub fn number_of_sets(&self) -> usize {
         self.member_unit.len() / self.members_per_set.max(1)
     }
@@ -83,7 +88,7 @@ pub struct UnitStates<'a> {
 }
 
 impl UnitStates<'_> {
-    fn coordinates_of(&self, unit: u32) -> &[f32] {
+    pub(super) fn coordinates_of(&self, unit: u32) -> &[f32] {
         let start = unit as usize * self.coordinates_per_unit;
         &self.state_coordinates[start..start + self.coordinates_per_unit]
     }
@@ -93,6 +98,7 @@ impl UnitStates<'_> {
 /// (donor `d`'s coefficients at `d * coordinates_per_unit ..`).
 pub type DeviationOfGene = Vec<f32>;
 
+#[cfg(test)]
 /// A section whose units the loss leaves out (for the section jackknife):
 /// a set anchored in it is dropped, and its units drop out of every other
 /// set (neither drawn as the positive nor in the softmax).
@@ -101,12 +107,14 @@ pub struct LeftOutSection<'a> {
     pub left_out_section: usize,
 }
 
+#[cfg(test)]
 impl LeftOutSection<'_> {
     fn leaves_out(&self, unit: u32) -> bool {
         self.section_index_of_unit[unit as usize] == self.left_out_section
     }
 }
 
+#[cfg(test)]
 /// The smooth part of the loss at `deviation`, optionally without one
 /// section's units, normalized by the activity it keeps; its gradient goes
 /// into `gradient` (same layout).
@@ -183,7 +191,7 @@ pub fn contrast_loss_and_gradient(
     (loss / total_activity) as f32
 }
 
-fn dot(a: &[f32], b: &[f32]) -> f32 {
+pub(super) fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
@@ -221,11 +229,11 @@ pub struct ContrastFitSettings {
     pub gradient_mapping_tolerance: f32,
 }
 
+#[cfg(test)]
 /// Fit one gene's deviation by FISTA, from 0 or from `start`, optionally
 /// without one section's units (a section jackknife replicate, started from
-/// the full fit: `section_jackknife`). The step is 1 / L with L the largest
-/// squared norm of a member's state coordinates, a bound on the smooth
-/// loss's curvature (a softmax's covariance of the members' coordinates).
+/// the full fit: `section_jackknife`), on its members gathered once
+/// (`gathered_fit`, which also sets the step).
 pub fn fit_deviation_of_gene(
     sets: &ContrastSetsOfGene,
     states: &UnitStates,
@@ -233,73 +241,11 @@ pub fn fit_deviation_of_gene(
     left_out: Option<&LeftOutSection>,
     settings: &ContrastFitSettings,
 ) -> FitOfGene {
-    let size = states.number_of_donors * states.coordinates_per_unit;
-    let mut deviation = match start {
-        Some(start) => start.to_vec(),
-        None => vec![0f32; size],
-    };
-    if sets.number_of_sets() == 0 {
-        return FitOfGene {
-            deviation,
-            reached_iteration_cap: false,
-        };
-    }
-    let curvature_bound = sets
-        .member_unit
-        .iter()
-        .map(|&p| states.coordinates_of(p).iter().map(|x| x * x).sum::<f32>())
-        .fold(0f32, f32::max)
-        .max(1e-6);
-    let step = 1.0 / curvature_bound;
-    let threshold = step * settings.group_lasso_penalty;
-
-    let mut extrapolated = deviation.clone();
-    let mut gradient = vec![0f32; size];
-    let mut momentum = 1f32;
-    for _ in 0..settings.max_iterations {
-        contrast_loss_and_gradient(&extrapolated, sets, states, left_out, &mut gradient);
-        let mut next: Vec<f32> = extrapolated
-            .iter()
-            .zip(&gradient)
-            .map(|(y, g)| y - step * g)
-            .collect();
-        shrink_each_donor_row_by_group_lasso(&mut next, states.coordinates_per_unit, threshold);
-        // restart the momentum when the step goes against the gradient
-        let against_gradient: f32 = extrapolated
-            .iter()
-            .zip(&next)
-            .zip(&deviation)
-            .map(|((y, n), d)| (y - n) * (n - d))
-            .sum();
-        let blend = if against_gradient > 0.0 {
-            momentum = 1.0;
-            0.0
-        } else {
-            let next_momentum = (1.0 + (1.0 + 4.0 * momentum * momentum).sqrt()) / 2.0;
-            let blend = (momentum - 1.0) / next_momentum;
-            momentum = next_momentum;
-            blend
-        };
-        // the gradient mapping (y − next) / step: 0 only at an optimum
-        let gradient_mapping_squared: f32 = extrapolated
-            .iter()
-            .zip(&next)
-            .map(|(y, n)| (y - n) * (y - n))
-            .sum::<f32>()
-            / (step * step);
-        for ((y, n), d) in extrapolated.iter_mut().zip(&next).zip(&deviation) {
-            *y = n + blend * (n - d);
-        }
-        deviation = next;
-        if gradient_mapping_squared.sqrt() <= settings.gradient_mapping_tolerance {
-            return FitOfGene {
-                deviation,
-                reached_iteration_cap: false,
-            };
-        }
-    }
-    FitOfGene {
-        deviation,
-        reached_iteration_cap: true,
-    }
+    let gathered = GatheredSets::new(sets, states, left_out.map(|l| l.section_index_of_unit));
+    fit_one(
+        &gathered,
+        left_out.map(|l| l.left_out_section as u32),
+        start.map(<[f32]>::to_vec),
+        settings,
+    )
 }

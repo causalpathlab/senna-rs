@@ -197,6 +197,20 @@ pub fn outputs_beside(manifest_path: &Path, out_prefix: &str) -> bool {
     dir(manifest_path) == dir(Path::new(out_prefix))
 }
 
+/// [`outputs_beside`], saying so when `out_prefix` is elsewhere and the run
+/// is left as it was.
+#[must_use]
+pub fn outputs_beside_run(manifest_path: &Path, out_prefix: &str) -> bool {
+    let beside = outputs_beside(manifest_path, out_prefix);
+    if !beside {
+        log::info!(
+            "--out {out_prefix} is outside the run's directory: {} is left as it was",
+            manifest_path.display()
+        );
+    }
+    beside
+}
+
 /// A command's output prefix: `out` when given, else beside the manifest
 /// `from` and named after it ([`derive_out_prefix`]). Not the manifest's
 /// recorded `prefix`: one copied from another machine names that machine's
