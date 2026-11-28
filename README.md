@@ -89,11 +89,7 @@ put this in the agent's own instructions (an `AGENTS.md`, a system prompt):
 > the user can watch with `senna attach`. `run_predict` places new cells in a
 > trained model's latent, `run_update` continues a trained model over new data,
 > and `run_layout` lays a run out again with chosen settings, umap's min_dist
-> and spread (flags umap-min-dist, umap-spread) among them; `joint: true` lays
-> out cells and a bge or simba run's co-embedded features together (any
-> method, as `{method}_joint`), and the flag `backbone` lays the pseudobulks
-> out on a DSE backbone of their graph (diffusion and phate use one at 0.25
-> by default; `no-backbone` turns it off). `view_open` opens a run (or a lupin round) and computes a missing layout or clustering first; in a terminal the same run opens with `senna view {run}.senna.json`. `view_map`
+> and spread (flags umap-min-dist, umap-spread) among them. `view_open` opens a run (or a lupin round) and computes a missing layout or clustering first; in a terminal the same run opens with `senna view {run}.senna.json`. `view_map`
 > draws the map with its legend; its arguments stay set until changed, so pass
 > only what changes. `view_markers` lists what sets a group apart, `view_cell`
 > names a point and its groups, and `view_export` writes figures. World
