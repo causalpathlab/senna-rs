@@ -3,33 +3,42 @@
 //! and collapsed). Each reads only that graph; cells are then placed by
 //! cheap Nyström.
 
+use super::backbone::backbone_edges;
 use super::fit_layout_common::{
     finalize_viz, preprocess_layout_data, resolve_inputs, LayoutCommonArgs,
 };
-use super::fit_layout_features::LayoutTarget;
+use super::fit_layout_features::{feature_pb_layout, LayoutTarget};
 use legume_numeric::matrix::layout::{
     diffusion_map_2d_on_graph, forceatlas2_layout_2d_on_graph, radial_tree_layout_2d_on_graph,
-    stress_layout_2d_on_graph,
+    stress_layout_2d_on_graph, Coarsened,
 };
 use senna::embed_common::*;
 
-type Edges = [(usize, usize, f32)];
+pub(crate) type Edges = [(usize, usize, f32)];
 
-/// Lays the run's PBs out by `layout` on the graph between them (`n` PBs
-/// and their edges), places the cells and writes it all under `method`.
-fn fit_on_pb_graph(
+/// Lay the run's PBs out by `layout` (given the PBs and the edges to lay
+/// them out on: the graph between them, or its `--backbone`), place the
+/// cells (and, with `--joint`, the features) and write it all under
+/// `method`. With `--target features`, the feature embedding's PBs instead,
+/// for a method that lays out features (`features_too`).
+pub(crate) fn lay_out_pbs(
     common: &LayoutCommonArgs,
     method: &str,
-    layout: impl FnOnce(usize, &Edges) -> Mat,
+    features_too: bool,
+    layout: impl FnOnce(&Coarsened, &Edges) -> anyhow::Result<Mat>,
 ) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        common.target == LayoutTarget::Cells,
-        "`layout {method}` lays out cells only; use `layout umap`, `layout phate` or `layout tsne` \
-         with --target features"
-    );
+    if common.target == LayoutTarget::Features {
+        anyhow::ensure!(
+            features_too,
+            "`layout {method}` lays out cells only; use `layout umap`, `layout phate` or \
+             `layout tsne` with --target features"
+        );
+        return feature_pb_layout(common, method, layout);
+    }
     let mut resolved = resolve_inputs(common)?;
     let prep = preprocess_layout_data(common, &resolved)?;
-    let pb_coords = layout(prep.pbs.n_pb(), &prep.pbs.pb_edges);
+    let edges = backbone_edges(common, &prep.pbs, method)?;
+    let pb_coords = layout(&prep.pbs, &edges)?;
     finalize_viz(common, &mut resolved, &prep, &pb_coords, method)
 }
 
@@ -41,8 +50,8 @@ pub struct LayoutStressArgs {
 
 pub fn fit_layout_stress(args: &LayoutStressArgs) -> anyhow::Result<()> {
     let seed = args.common.seed;
-    fit_on_pb_graph(&args.common, "stress", |n, e| {
-        stress_layout_2d_on_graph(n, e, seed)
+    lay_out_pbs(&args.common, "stress", false, |pbs, e| {
+        Ok(stress_layout_2d_on_graph(pbs.n_pb(), e, seed))
     })
 }
 
@@ -57,8 +66,13 @@ pub struct LayoutForceAtlas2Args {
 
 pub fn fit_layout_forceatlas2(args: &LayoutForceAtlas2Args) -> anyhow::Result<()> {
     let (iterations, seed) = (args.iterations, args.common.seed);
-    fit_on_pb_graph(&args.common, "forceatlas2", |n, e| {
-        forceatlas2_layout_2d_on_graph(n, e, iterations, seed)
+    lay_out_pbs(&args.common, "forceatlas2", false, |pbs, e| {
+        Ok(forceatlas2_layout_2d_on_graph(
+            pbs.n_pb(),
+            e,
+            iterations,
+            seed,
+        ))
     })
 }
 
@@ -77,8 +91,8 @@ pub struct LayoutDiffusionArgs {
 
 pub fn fit_layout_diffusion(args: &LayoutDiffusionArgs) -> anyhow::Result<()> {
     let t = args.diffusion_t;
-    fit_on_pb_graph(&args.common, "diffusion", |n, e| {
-        diffusion_map_2d_on_graph(n, e, t)
+    lay_out_pbs(&args.common, "diffusion", false, |pbs, e| {
+        Ok(diffusion_map_2d_on_graph(pbs.n_pb(), e, t))
     })
 }
 
@@ -89,7 +103,7 @@ pub struct LayoutRadialArgs {
 }
 
 pub fn fit_layout_radial(args: &LayoutRadialArgs) -> anyhow::Result<()> {
-    fit_on_pb_graph(&args.common, "radial", |n, e| {
-        radial_tree_layout_2d_on_graph(n, e, None)
+    lay_out_pbs(&args.common, "radial", false, |pbs, e| {
+        Ok(radial_tree_layout_2d_on_graph(pbs.n_pb(), e, None))
     })
 }

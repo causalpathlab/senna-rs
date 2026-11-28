@@ -15,8 +15,8 @@ fn target(from: &str) -> Target {
 }
 
 fn layout(v: Value) -> Result<Task> {
-    let a: LayoutArgs = parse(v).unwrap();
-    layout_task(&a, &target(&a.run))
+    let a: LayoutArgs = parse(v)?;
+    layout_task(&a, &target(&a.run)).map(|(task, _)| task)
 }
 
 #[test]
@@ -98,4 +98,22 @@ fn a_layout_senna_would_refuse_is_refused_before_it_runs() {
     ))
     .unwrap();
     assert_eq!(t.argv[6..], ["--umap-spread=2.0", "--umap-min-dist=1.5"]);
+}
+
+#[test]
+fn a_joint_flag_lays_out_cells_and_features_together_as_method_joint() {
+    let t = layout(json!({"run": "d/r.senna.json", "method": "phate", "joint": true})).unwrap();
+    assert_eq!(t.argv.iter().filter(|a| *a == "--joint").count(), 1);
+    assert!(t.made[0].1.ends_with("r.phate_joint.cell_coords.parquet"));
+    assert_eq!(t.summary, "senna layout phate_joint of d/r.senna.json");
+    // A joint flag that is not a bool, or joint with the feature embedding:
+    // refused.
+    assert!(layout(json!({"run": "d/r.senna.json", "method": "phate", "joint": "yes"})).is_err());
+    assert!(layout(json!({
+        "run": "d/r.senna.json",
+        "method": "phate",
+        "target": "features",
+        "joint": true
+    }))
+    .is_err());
 }

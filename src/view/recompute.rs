@@ -9,12 +9,47 @@ use std::process::Command;
 /// clustering default) in the middle; higher gives more clusters.
 pub(crate) const RESOLUTIONS: [&str; 9] = ["0.2", "0.3", "0.5", "0.7", "1", "1.5", "2", "3", "5"];
 
+/// The cell layout methods, the default first.
+const CELL_METHODS: [&str; 9] = [
+    "tsne",
+    "umap",
+    "phate",
+    "lle",
+    "sugiyama",
+    "stress",
+    "forceatlas2",
+    "diffusion",
+    "radial",
+];
+
+/// `method` as a run records it now: `joint`, from before every layout could
+/// be joint, is `umap_joint` unless the run (`has`) still has a `joint` map.
+pub(crate) fn current_joint_name(method: &str, has: impl Fn(&str) -> bool) -> String {
+    if method == "joint" && !has("joint") {
+        "umap_joint".into()
+    } else {
+        method.into()
+    }
+}
+
+/// The method a layout's recorded name was made by: `tsne_joint` by
+/// `tsne`; `joint`, from before every layout could be joint, by `umap`;
+/// any other name is its own method.
+fn base(method: &str) -> &str {
+    if method == "joint" {
+        "umap"
+    } else {
+        method.strip_suffix("_joint").unwrap_or(method)
+    }
+}
+
 /// One thing senna computes for a run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
     CellLayout,
     FeatureLayout,
-    /// Cells and co-embedded features in one layout: the `joint` method.
+    /// Cells and co-embedded features in one layout (`--joint`), by any
+    /// cell layout method: `{method}_joint`.
     JointLayout,
     CellClusters,
     FeatureClusters,
@@ -40,7 +75,7 @@ impl Step {
 
     /// The layout that makes a cell map of method `method`.
     pub fn for_method(method: &str) -> Self {
-        if method == "joint" {
+        if base(method) != method {
             Step::JointLayout
         } else {
             Step::CellLayout
@@ -52,24 +87,13 @@ impl Step {
     }
 
     /// What the step's one setting can be: a layout's methods (the default
-    /// first; only umap, phate and tsne lay out features), a clustering's
-    /// resolutions, nothing for the joint layout.
+    /// first; only umap, phate and tsne lay out features; a joint layout by
+    /// any cell method), a clustering's resolutions.
     pub fn settings(self) -> &'static [&'static str] {
         match self {
-            Step::CellLayout => &[
-                "tsne",
-                "umap",
-                "phate",
-                "lle",
-                "sugiyama",
-                "stress",
-                "forceatlas2",
-                "diffusion",
-                "radial",
-            ],
+            Step::CellLayout | Step::JointLayout => &CELL_METHODS,
             Step::FeatureLayout => &["tsne", "umap", "phate"],
             Step::CellClusters | Step::FeatureClusters => &RESOLUTIONS,
-            Step::JointLayout => &[],
         }
     }
 
@@ -100,7 +124,7 @@ impl Step {
         match self {
             Step::CellLayout => Some((setting.into(), SpaceKind::Cells)),
             Step::FeatureLayout => Some((setting.into(), SpaceKind::Features)),
-            Step::JointLayout => Some(("joint".into(), SpaceKind::Cells)),
+            Step::JointLayout => Some((format!("{}_joint", base(setting)), SpaceKind::Cells)),
             _ => None,
         }
     }
@@ -116,8 +140,7 @@ impl Step {
     }
 
     /// The tables the step writes beside `t`'s output prefix, as `argv`
-    /// runs it; none for the joint layout, whose names its command
-    /// chooses.
+    /// runs it.
     pub fn outputs(self, t: &Target, setting: &str) -> Vec<String> {
         let out = &t.out;
         match self {
@@ -125,7 +148,7 @@ impl Step {
             Step::FeatureLayout => vec![format!("{out}.{setting}.feature_coords.parquet")],
             Step::CellClusters => vec![format!("{out}.clusters.parquet")],
             Step::FeatureClusters => vec![format!("{out}.feature_clusters.parquet")],
-            Step::JointLayout => Vec::new(),
+            Step::JointLayout => vec![format!("{out}.{}_joint.cell_coords.parquet", base(setting))],
         }
     }
 
@@ -144,10 +167,9 @@ impl Step {
             }
             v
         } else {
-            // The joint layout is umap over cells and features together.
             let (method, extra): (&str, &[&str]) = match self {
                 Step::FeatureLayout => (setting, &["--target", "features"]),
-                Step::JointLayout => ("umap", &["--joint"]),
+                Step::JointLayout => (base(setting), &["--joint"]),
                 _ => (setting, &[]),
             };
             [
@@ -252,7 +274,7 @@ impl Menu {
             .into_iter()
             .map(|step| {
                 let wanted = if step == on_screen && !step.is_clustering() {
-                    method
+                    base(method)
                 } else {
                     step.default_setting()
                 };
@@ -537,14 +559,14 @@ mod tests {
             ]
         );
         assert!(!target(true).offered().contains(&Step::JointLayout));
-        // One line of its own, no method to pick: umap over cells and
-        // features together, recorded as the `joint` method.
-        assert!(Step::JointLayout.settings().is_empty());
+        // Any cell layout method, laid out with the features and recorded as
+        // `{method}_joint`.
+        assert_eq!(Step::JointLayout.settings(), Step::CellLayout.settings());
         assert_eq!(
-            Step::JointLayout.argv(&t, ""),
+            Step::JointLayout.argv(&t, "phate"),
             argv(&[
                 "layout",
-                "umap",
+                "phate",
                 "--joint",
                 "--from",
                 "run.senna.json",
@@ -552,9 +574,21 @@ mod tests {
                 "run"
             ])
         );
-        let m = Menu::new(&t, Step::JointLayout, "joint");
-        assert_eq!(m.chosen(), vec![(Step::JointLayout, "")]);
+        assert_eq!(
+            Step::JointLayout.outputs(&t, "phate"),
+            vec!["run.phate_joint.cell_coords.parquet".to_string()]
+        );
+        assert_eq!(
+            Step::JointLayout.shows("phate_joint"),
+            Some(("phate_joint".into(), crate::view::SpaceKind::Cells))
+        );
+        // The menu opened on a joint map starts on its method; a `joint` map
+        // from before every layout could be joint is umap's.
+        let m = Menu::new(&t, Step::JointLayout, "tsne_joint");
+        assert_eq!(m.chosen(), vec![(Step::JointLayout, "tsne")]);
         assert_eq!(m.at, 2);
+        let m = Menu::new(&t, Step::JointLayout, "joint");
+        assert_eq!(m.chosen(), vec![(Step::JointLayout, "umap")]);
     }
 
     #[test]
@@ -633,6 +667,15 @@ mod tests {
             ])
         );
         assert_eq!(Step::for_method("phate"), Step::CellLayout);
+        assert_eq!(Step::for_method("phate_joint"), Step::JointLayout);
+        // `joint` from an older run: kept while the run has it, else umap's.
+        assert_eq!(current_joint_name("joint", |m| m == "joint"), "joint");
+        assert_eq!(current_joint_name("joint", |_| false), "umap_joint");
+        assert_eq!(current_joint_name("tsne", |_| false), "tsne");
+        assert_eq!(
+            Step::JointLayout.argv(&t, "phate_joint")[..3],
+            argv(&["layout", "phate", "--joint"])[..]
+        );
     }
 
     #[test]

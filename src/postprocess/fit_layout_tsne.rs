@@ -5,10 +5,8 @@
 //! coordinates (seeded via the shared `--seed` flag). `--target features`
 //! takes the same route over the feature embedding (`feature_pb_layout`).
 
-use super::fit_layout_common::{
-    finalize_viz, preprocess_layout_data, resolve_inputs, LayoutCommonArgs,
-};
-use super::fit_layout_features::{feature_pb_layout, LayoutTarget};
+use super::fit_layout_common::LayoutCommonArgs;
+use super::fit_layout_graph::{lay_out_pbs, Edges};
 use legume_numeric::matrix::layout::{tsne_layout_2d_on_graph, Coarsened, TsneArgs};
 use senna::embed_common::*;
 
@@ -29,18 +27,14 @@ pub struct LayoutTsneArgs {
 }
 
 pub fn fit_layout_tsne(args: &LayoutTsneArgs) -> anyhow::Result<()> {
-    if args.common.target == LayoutTarget::Features {
-        return feature_pb_layout(&args.common, "tsne", |pbs| tsne_of_pbs(args, pbs));
-    }
-    let mut resolved = resolve_inputs(&args.common)?;
-    // t-SNE is PB-level (the PB graph → 2D); cells placed by Nyström.
-    let prep = preprocess_layout_data(&args.common, &resolved)?;
-    let pb_coords = tsne_of_pbs(args, &prep.pbs)?;
-    finalize_viz(&args.common, &mut resolved, &prep, &pb_coords, "tsne")
+    // PB-level (the PB graph → 2D); cells placed by Nyström.
+    lay_out_pbs(&args.common, "tsne", true, |pbs, e| {
+        tsne_of_pbs(args, pbs, e)
+    })
 }
 
-/// t-SNE of the PBs on the graph between them, each weighted by its size.
-fn tsne_of_pbs(args: &LayoutTsneArgs, pbs: &Coarsened) -> anyhow::Result<Mat> {
+/// t-SNE of the PBs on `edges`, each weighted by its size.
+fn tsne_of_pbs(args: &LayoutTsneArgs, pbs: &Coarsened, edges: &Edges) -> anyhow::Result<Mat> {
     let n = pbs.n_pb();
     info!(
         "Running t-SNE on the PB graph (iter={}, seed={}) on {n} PBs ...",
@@ -48,7 +42,7 @@ fn tsne_of_pbs(args: &LayoutTsneArgs, pbs: &Coarsened) -> anyhow::Result<Mat> {
     );
     let pb_coords = tsne_layout_2d_on_graph(
         n,
-        &pbs.pb_edges,
+        edges,
         &TsneArgs {
             n_iter: args.tsne_iter,
             density_lambda: args.tsne_density_lambda,

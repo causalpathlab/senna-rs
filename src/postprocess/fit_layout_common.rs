@@ -15,6 +15,7 @@ use super::fit_layout_features::{
     place_features_on_cells, record_cell_layout, write_features_on_cells, FeatureSpace,
     LayoutTarget,
 };
+use super::fit_layout_joint::{joint_pbs, FeatureTable, Joint};
 use data_beans::alg::random_projection::binary_sort_columns;
 use legume_numeric::matrix::common_io::read_lines;
 use legume_numeric::matrix::dmatrix_util::winsorize_rows_inplace;
@@ -106,6 +107,24 @@ pub struct LayoutCommonArgs {
     )]
     pub out: Option<Box<str>>,
 
+    #[command(flatten)]
+    pub backbone: super::backbone::BackboneArgs,
+
+    #[arg(
+        long,
+        help = "Lay out cells and the run's co-embedded features together, as {method}_joint",
+        long_help = "Lay out cells and features in one map, recorded as the `{method}_joint`\n\
+                     method. For runs whose cells and features share one embedding (bge,\n\
+                     simba, resolve-embedding-space) and that wrote a feature co-embedding.\n\
+                     Cells and features are coarsened into PBs together on their joint graph\n\
+                     (a kNN over all of them, plus each feature's nearest cells), the PBs laid\n\
+                     out by the method, and every cell and feature placed on them; so\n\
+                     features sit among the cells they belong to and pull on the map, rather\n\
+                     than being placed on a finished cell map. Cells only (not --target\n\
+                     features)."
+    )]
+    pub joint: bool,
+
     #[arg(
         long,
         short = 'd',
@@ -144,7 +163,8 @@ pub struct LayoutCommonArgs {
         help = "Neighbours per cell, counting itself, in the cell kNN graph",
         long_help = "Neighbours per cell in the cell kNN graph every layout reads (counting\n\
                      the cell itself, as uwot's n_neighbors): the PB layouts coarsen and\n\
-                     collapse it. Also the neighbours of a --target features or --joint UMAP."
+                     collapse it. Also the neighbours of the feature graph (--target\n\
+                     features) and of the joint graph (--joint)."
     )]
     pub knn: usize,
 
@@ -226,7 +246,7 @@ pub struct LayoutCommonArgs {
                      N:    drop PBs whose score is more than N MADs above the median.\n\
                      \n\
                      auto needs at least 20 PBs to tell a tail from the rest; with fewer\n\
-                     it keeps every PB. PB layouts only: `umap --joint` lays out every cell.\n\
+                     it keeps every PB. With --joint, an isolated PB's features go too.\n\
                      Dropped cells get no coordinates and are listed in\n\
                      {out}.layout_outliers.tsv; `senna view` leaves them out."
     )]
@@ -340,6 +360,9 @@ pub(crate) fn resolve_inputs(args: &LayoutCommonArgs) -> anyhow::Result<Resolved
 /// the cells to place by Nyström.
 pub(crate) struct PbLayoutPrep {
     pub cells: CellTable,
+    /// The co-embedded features laid out with the cells (`--joint`); the
+    /// PBs' membership then runs over the cells, then these.
+    pub joint: Option<Joint>,
     /// The PBs (`usize::MAX` for a cell in a pruned one), the cell graph
     /// collapsed onto them, and their mean cell features.
     pub pbs: Coarsened,
@@ -606,7 +629,22 @@ pub(crate) fn preprocess_layout_data(
     resolved: &ResolvedViz,
 ) -> anyhow::Result<PbLayoutPrep> {
     let cells = cell_table(args, resolved)?;
-    let pbs = cell_pbs(&cells, args, resolved)?;
+    let features = if args.joint {
+        Some(FeatureTable::read(resolved, cells.cells_kn.nrows())?)
+    } else {
+        None
+    };
+    // The cells, with any features, grouped into PBs.
+    let group = |cells: &CellTable, features: Option<FeatureTable>| {
+        anyhow::Ok(match features {
+            Some(features) => {
+                let (pbs, table_kn) = joint_pbs(cells, &features, args)?;
+                (pbs, Some(Joint { features, table_kn }))
+            }
+            None => (cell_pbs(cells, args, resolved)?, None),
+        })
+    };
+    let (pbs, joint) = group(&cells, features)?;
     let listed = format!(
         "{}.layout_outliers.tsv",
         run_manifest::out_prefix(args.out.as_deref(), &args.from)
@@ -623,33 +661,42 @@ pub(crate) fn preprocess_layout_data(
             }
             _ => {}
         }
-        return Ok(PbLayoutPrep { cells, pbs });
+        return Ok(PbLayoutPrep { cells, joint, pbs });
     }
-    // Their cells out, and the PBs formed again from the rest (a cell of no
-    // PB, `usize::MAX`, stays).
-    let is_out: Vec<bool> = (0..cells.names.len())
+    // Their cells (and features) out, and the PBs formed again from the
+    // rest (a column of no PB, `usize::MAX`, stays).
+    let is_out: Vec<bool> = (0..pbs.membership.len())
         .map(|c| {
             pbs.membership
                 .get(c)
                 .is_some_and(|&g| out.get(g) == Some(&true))
         })
         .collect();
+    let n_cells = cells.names.len();
     let kept = cells.keep_cols(|c| !is_out[c]);
-    let dropped: Vec<&str> = (0..cells.names.len())
+    let kept_features = joint
+        .as_ref()
+        .map(|j| j.features.keep_cols(|i| !is_out[n_cells + i]));
+    let dropped: Vec<&str> = (0..n_cells)
         .filter(|&c| is_out[c])
         .map(|c| &*cells.names[c])
         .collect();
     info!(
-        "--drop-outliers {}: {} of {} PBs isolated, {} cells left out",
+        "--drop-outliers {}: {} of {} PBs isolated, {} cells and {} features left out",
         args.drop_outliers,
         out.iter().filter(|&&o| o).count(),
         out.len(),
-        dropped.len()
+        dropped.len(),
+        is_out[n_cells..].iter().filter(|&&o| o).count()
     );
     std::fs::write(&listed, format!("cell\n{}\n", dropped.join("\n")))
         .map_err(|e| anyhow::anyhow!("{listed}: {e}"))?;
-    let pbs = cell_pbs(&kept, args, resolved)?;
-    Ok(PbLayoutPrep { cells: kept, pbs })
+    let (pbs, joint) = group(&kept, kept_features)?;
+    Ok(PbLayoutPrep {
+        cells: kept,
+        joint,
+        pbs,
+    })
 }
 
 /// The cells grouped into PBs and the graph between them (see
@@ -820,14 +867,35 @@ pub(crate) fn finalize_viz(
     pb_coords: &Mat,
     method: &str,
 ) -> anyhow::Result<()> {
-    let cell_coords = prep.pbs.place_cells(
-        &prep.cells.cells_kn,
-        pb_coords,
-        args.place_knn,
-        args.kernel_alpha,
+    // Cells (and features) placed on the PBs they were grouped into; with
+    // `--joint` the table is the cells then the features.
+    let table = prep
+        .joint
+        .as_ref()
+        .map_or(&prep.cells.cells_kn, |j| &j.table_kn);
+    let coords = prep
+        .pbs
+        .place_cells(table, pb_coords, args.place_knn, args.kernel_alpha);
+    let n = prep.cells.names.len();
+    let cell_coords = coords.rows(0, n).into_owned();
+    let Some(joint) = &prep.joint else {
+        info!("Placed cells by Nyström");
+        return write_viz_outputs_pb(args, resolved, prep, pb_coords, &cell_coords, method, None);
+    };
+    let feature_coords = coords.rows(n, coords.nrows() - n).into_owned();
+    info!(
+        "Placed cells and {} features by Nyström",
+        joint.features.names.len()
     );
-    info!("Placed cells by Nyström");
-    write_viz_outputs_pb(args, resolved, prep, pb_coords, &cell_coords, method)
+    write_viz_outputs_pb(
+        args,
+        resolved,
+        prep,
+        pb_coords,
+        &cell_coords,
+        &format!("{method}_joint"),
+        Some((&joint.features.names, &feature_coords)),
+    )
 }
 
 fn write_viz_outputs_pb(
@@ -837,6 +905,7 @@ fn write_viz_outputs_pb(
     pb_coords: &Mat,
     cell_coords: &Mat,
     method: &str,
+    placed_features: Option<(&[Box<str>], &Mat)>,
 ) -> anyhow::Result<()> {
     let pb_names: Vec<Box<str>> = (0..pb_coords.nrows())
         .map(|i| format!("PB_{i}").into_boxed_str())
@@ -901,76 +970,8 @@ fn write_viz_outputs_pb(
 
     info!("Saved {pb_coords_path}, {pb_feat_path}, {cell_coords_path}");
 
-    let feature_path = place_features_on_cells(
-        args,
-        &resolved.manifest,
-        &resolved.manifest_path,
-        out,
-        method,
-        &prep.cells.cells_kn,
-        cell_coords,
-    )?;
-
-    resolved.record(
-        method,
-        &LayoutEntry {
-            cell_coords: Some(cell_coords_path),
-            pb_coords: Some(pb_coords_path),
-            feature_on_cell_coords: feature_path,
-            feature_coords: None,
-        },
-    )?;
-
-    Ok(())
-}
-
-pub(crate) fn write_cell_layout(
-    args: &LayoutCommonArgs,
-    resolved: &mut ResolvedViz,
-    prep: &CellTable,
-    cell_coords: &Mat,
-    method: &str,
-    placed_features: Option<(&[Box<str>], &Mat)>,
-) -> anyhow::Result<()> {
-    let cell_names = &prep.names;
-    let n_cells = cell_coords.nrows();
-    anyhow::ensure!(
-        cell_names.len() == n_cells,
-        "cell_coords rows ({n_cells}) ≠ cells ({})",
-        cell_names.len()
-    );
-
-    let out = &resolved.out;
-    let cell_coords_path = format!("{out}.{method}.cell_coords.parquet");
-
-    let cluster_ids = match &args.clusters {
-        Some(path) => Some(load_cluster_assignments(path, cell_names)?),
-        None => None,
-    };
-
-    let n_extra = cluster_ids.as_ref().map_or(0, |_| 1);
-    let mut cell_out = Mat::zeros(n_cells, 2 + n_extra);
-    cell_out.column_mut(0).copy_from(&cell_coords.column(0));
-    cell_out.column_mut(1).copy_from(&cell_coords.column(1));
-
-    let mut col_names: Vec<Box<str>> = vec!["x".into(), "y".into()];
-    if let Some(ref clusters) = cluster_ids {
-        for (i, &c) in clusters.iter().enumerate() {
-            cell_out[(i, 2)] = c as f32;
-        }
-        col_names.push("cluster".into());
-    }
-
-    cell_out.to_parquet_with_names(
-        &cell_coords_path,
-        (Some(cell_names), Some("cell")),
-        Some(&col_names),
-    )?;
-
-    info!("Saved {cell_coords_path}");
-
-    // Features laid out with the cells (a joint layout) keep their own
-    // coordinates; otherwise they are placed on the finished cell map.
+    // Features laid out with the cells (`--joint`) keep their own places;
+    // otherwise they are placed on the finished cell map.
     let feature_path = match placed_features {
         Some((names, coords)) => Some(write_features_on_cells(out, method, names, coords)?),
         None => place_features_on_cells(
@@ -979,7 +980,7 @@ pub(crate) fn write_cell_layout(
             &resolved.manifest_path,
             out,
             method,
-            &prep.cells_kn,
+            &prep.cells.cells_kn,
             cell_coords,
         )?,
     };
@@ -988,8 +989,9 @@ pub(crate) fn write_cell_layout(
         method,
         &LayoutEntry {
             cell_coords: Some(cell_coords_path),
+            pb_coords: Some(pb_coords_path),
             feature_on_cell_coords: feature_path,
-            ..Default::default()
+            feature_coords: None,
         },
     )?;
 

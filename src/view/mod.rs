@@ -601,10 +601,19 @@ impl Scene {
 }
 
 fn pick_space(data: &Dataset, method: Option<&str>, space: Option<&str>) -> usize {
+    let method = method.map(|m| {
+        recompute::current_joint_name(m, |name| {
+            data.spaces
+                .iter()
+                .any(|s| s.method.eq_ignore_ascii_case(name))
+        })
+    });
     data.spaces
         .iter()
         .position(|s| {
-            method.is_none_or(|m| s.method.eq_ignore_ascii_case(m))
+            method
+                .as_deref()
+                .is_none_or(|m| s.method.eq_ignore_ascii_case(m))
                 && space.is_none_or(|t| s.kind.slug().eq_ignore_ascii_case(t))
         })
         .unwrap_or(0)
@@ -662,9 +671,13 @@ fn prepare_run(args: &ViewArgs, from: &str, run_step: &RunStep) -> anyhow::Resul
     };
     // The method asked for, else any: a feature map alone is no cell layout.
     let no_cells = |e: &senna::run_manifest::LayoutEntry| !here(&e.cell_coords);
+    let has_cells = |name: &str| m.layout.methods.get(name).is_some_and(|e| !no_cells(e));
+    // A `joint` map from before every layout could be joint is made again
+    // as `umap_joint`, as `pick_space` then opens it.
+    let method = recompute::current_joint_name(&method, has_cells);
     let wants_cell_layout = target.has_cells
         && match &args.method {
-            Some(w) => m.layout.methods.get(w.as_ref()).is_none_or(no_cells),
+            Some(_) => !has_cells(&method),
             None => !here(&m.layout.cell_coords) && m.layout.methods.values().all(no_cells),
         };
     let run = |step: Step, method: &str, why: String| {
