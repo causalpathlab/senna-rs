@@ -2,15 +2,18 @@
 //!
 //! * `fit_genes_on_cpu_threads` (`--device cpu`): one gene per rayon task,
 //!   `gathered_fit` (with `section_jackknife`) on the CPU;
-//! * `fit_genes_in_blocks` (`--device cuda` or `metal`): blocks of genes on
-//!   a candle device, `batched_contrast_fit`, the block size taken from the
-//!   device's free memory.
+//! * `fit_genes_on_device` (`--device cuda`): blocks of genes on the GPU,
+//!   `batched_contrast_fit`, as many genes to a block as the device's free
+//!   memory takes.
 //!
-//! Both read a gene's activity the same way (`write_activity_of_gene`): its
-//! pooled counts on each unit, divided by its same-section factor.
+//! Both fit a gene on the same sets (`ActivityInputs::sets_of_gene`): those
+//! of the anchors near its counts that hold any of its activity, its
+//! pooled counts on each unit divided by its same-section factor.
 
-use super::batched_contrast_fit::{fit_block_of_genes, SharedContrastTensors};
-use super::contrast_fit::{contrast_sets_of_gene, ContrastFitSettings, UnitStates};
+use super::batched_contrast_fit::{fit_block_of_genes, GeneRows, SetsOnDevice};
+use super::contrast_fit::{
+    contrast_sets_of_gene, ContrastFitSettings, ContrastSetsOfGene, UnitStates,
+};
 use super::gathered_fit::{fit_gene, GatheredSets};
 use super::matched_other_donor_units::MatchedOtherDonorUnits;
 use super::{same_section_gene_factor, IndexedSections};
@@ -105,6 +108,29 @@ impl ActivityInputs<'_> {
         }
         units
     }
+
+    /// A gene's contrast sets, as both paths fit them: the sets of the
+    /// anchors (`is_anchor`) near its counts, in unit order, that hold any
+    /// of its activity. The scratch is left at 0.
+    fn sets_of_gene(
+        &self,
+        nonzero_units: &[(u32, f32)],
+        is_anchor: impl Fn(u32) -> bool,
+        scratch: &mut GeneScratch,
+    ) -> ContrastSetsOfGene {
+        // only the anchors near the gene's counts: the sets of every other
+        // anchor have no activity
+        let mut anchors_with_signal = self.write_activity_of_gene(nonzero_units, scratch);
+        anchors_with_signal.retain(|&u| is_anchor(u));
+        anchors_with_signal.sort_unstable();
+        let sets = contrast_sets_of_gene(
+            &scratch.activity_of_unit,
+            &anchors_with_signal,
+            self.matched,
+        );
+        clear_activity_of_gene(nonzero_units, scratch);
+        sets
+    }
 }
 
 fn clear_activity_of_gene(nonzero_units: &[(u32, f32)], scratch: &mut GeneScratch) {
@@ -132,17 +158,7 @@ pub(super) fn fit_genes_on_cpu_threads(
         .map_init(
             || inputs.new_scratch(),
             |scratch, nonzero_units| {
-                // only the anchors near the gene's counts, in anchor order: the
-                // sets of every other anchor have no activity
-                let mut anchors_with_signal = inputs.write_activity_of_gene(nonzero_units, scratch);
-                anchors_with_signal.retain(|&u| is_anchor[u as usize]);
-                anchors_with_signal.sort_unstable();
-                let sets = contrast_sets_of_gene(
-                    &scratch.activity_of_unit,
-                    &anchors_with_signal,
-                    inputs.matched,
-                );
-                clear_activity_of_gene(nonzero_units, scratch);
+                let sets = inputs.sets_of_gene(nonzero_units, |u| is_anchor[u as usize], scratch);
                 // The gene's members gathered once, for its full fit and refits.
                 let gathered =
                     GatheredSets::new(&sets, states, Some(&inputs.sections.section_index_of_unit));
@@ -165,60 +181,56 @@ pub(super) fn fit_genes_on_cpu_threads(
         .collect()
 }
 
-/// Genes per block on a device without a memory query (CPU, Metal).
-const GENES_PER_BLOCK_WITHOUT_MEMORY_QUERY: usize = 16;
+/// Genes in a block at most, whatever the memory allows: it bounds the
+/// block's per-item tensors and host arrays.
+const MAX_GENES_PER_BLOCK: usize = 1024;
 
-/// How many genes a block fits in: on CUDA, as many as fit `memory_fraction`
-/// of the device's free memory (each gene its activity and its refits'
-/// working tensors, the refit phase being the larger), else a fixed count.
-pub(super) fn genes_per_block(shared: &SharedContrastTensors, memory_fraction: f32) -> usize {
-    let refits_per_gene = (shared.number_of_fits - 1).max(1);
-    let bytes_per_gene = shared.bytes_per_item() * refits_per_gene
-        + shared.member_unit.len() * std::mem::size_of::<f32>();
-    match legume_numeric::candle::device::gpu_mem_info(shared.device()) {
-        Some((free, _total)) => {
-            let room = f64::from(memory_fraction.clamp(0.05, 0.95)) * free as f64;
-            ((room / bytes_per_gene as f64) as usize).max(1)
-        }
-        None => GENES_PER_BLOCK_WITHOUT_MEMORY_QUERY,
-    }
-}
+/// The device memory a block of genes may take where the device reports
+/// no free memory.
+const BLOCK_BYTES_WITHOUT_MEMORY_QUERY: usize = 1 << 30;
 
-/// `--device cuda` or `metal`: blocks of `genes_per_block` genes, each
-/// block's activities read on CPU threads and fitted on the device.
-pub(super) fn fit_genes_in_blocks(
+/// `--device cuda`: genes read on CPU threads (their sets and each fit's
+/// step) [`MAX_GENES_PER_BLOCK`] at a time, cut into blocks of as many as
+/// fit `memory_fraction` of the device's free memory, each block fitted on
+/// the device.
+pub(super) fn fit_genes_on_device(
     nonzero_units_of_gene: &[Vec<(u32, f32)>],
     inputs: &ActivityInputs,
-    shared: &SharedContrastTensors,
+    sets: &SetsOnDevice,
     settings: &ContrastFitSettings,
-    genes_per_block: usize,
+    memory_fraction: f32,
 ) -> anyhow::Result<Vec<FittedGene>> {
+    let budget = match legume_numeric::candle::device::gpu_mem_info(sets.device()) {
+        Some((free, _total)) => {
+            (f64::from(memory_fraction.clamp(0.05, 0.95)) * free as f64) as usize
+        }
+        None => BLOCK_BYTES_WITHOUT_MEMORY_QUERY,
+    };
+    log::info!(
+        "Blocks of genes within {:.0} MB of device memory, {MAX_GENES_PER_BLOCK} genes at most",
+        budget as f64 / 1e6
+    );
     let progress = indicatif::ProgressBar::new(nonzero_units_of_gene.len() as u64);
     let mut fitted = Vec::with_capacity(nonzero_units_of_gene.len());
-    for block in nonzero_units_of_gene.chunks(genes_per_block.max(1)) {
-        // each gene's activity on every member of every set
-        let member_activity_of_gene: Vec<Vec<f32>> = block
+    for read_together in nonzero_units_of_gene.chunks(MAX_GENES_PER_BLOCK) {
+        let rows: Vec<GeneRows> = read_together
             .par_iter()
             .map_init(
                 || inputs.new_scratch(),
                 |scratch, nonzero_units| {
-                    inputs.write_activity_of_gene(nonzero_units, scratch);
-                    let member_activity = shared
-                        .member_unit
-                        .iter()
-                        .map(|&unit| scratch.activity_of_unit[unit as usize])
-                        .collect();
-                    clear_activity_of_gene(nonzero_units, scratch);
-                    member_activity
+                    sets.rows_of_gene(inputs.sets_of_gene(
+                        nonzero_units,
+                        |u| sets.is_anchor(u),
+                        scratch,
+                    ))
                 },
             )
             .collect();
-        fitted.extend(fit_block_of_genes(
-            shared,
-            &member_activity_of_gene,
-            settings,
-        )?);
-        progress.inc(block.len() as u64);
+        let bytes: Vec<u64> = rows.iter().map(|g| sets.bytes_of_gene(g) as u64).collect();
+        for (lb, ub) in legume_numeric::matrix::utils::byte_budget_intervals(&bytes, budget, 1) {
+            fitted.extend(fit_block_of_genes(sets, &rows[lb..ub], settings)?);
+            progress.inc((ub - lb) as u64);
+        }
     }
     progress.finish_and_clear();
     Ok(fitted)

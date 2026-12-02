@@ -55,35 +55,113 @@ impl GatheredSets {
         section_index_of_unit: Option<&[usize]>,
     ) -> Self {
         let width = states.coordinates_per_unit;
-        let n = sets.member_unit.len();
-        let mut coordinates = Vec::with_capacity(n * width);
-        let mut squared_norm = Vec::with_capacity(n);
-        for &unit in &sets.member_unit {
-            let z = states.coordinates_of(unit);
-            coordinates.extend_from_slice(z);
-            squared_norm.push(z.iter().map(|x| x * x).sum());
-        }
-        let unit_index = |table: &[usize]| -> Vec<u32> {
-            sets.member_unit
-                .iter()
-                .map(|&u| table[u as usize] as u32)
-                .collect()
-        };
+        let members = gather_members(&sets.member_unit, states, section_index_of_unit);
         Self {
             width,
             deviation_size: states.number_of_donors * width,
             members_per_set: sets.members_per_set,
-            coordinates,
-            donor: unit_index(states.donor_index_of_unit),
-            section: section_index_of_unit.map(unit_index),
+            coordinates: members.coordinates,
+            donor: members.donor,
+            section: members.section,
             activity: sets.member_activity.clone(),
-            squared_norm,
+            squared_norm: members.squared_norm,
         }
     }
 
+    /// The members as a fit's step reads them.
+    pub(super) fn members(&self) -> MembersOfSets<'_> {
+        MembersOfSets {
+            activity: &self.activity,
+            squared_norm: &self.squared_norm,
+            section: self.section.as_deref(),
+            members_per_set: self.members_per_set,
+        }
+    }
+
+    fn coordinates_of(&self, member: usize) -> &[f32] {
+        &self.coordinates[member * self.width..(member + 1) * self.width]
+    }
+}
+
+/// Members' state coordinates (`[members × width]`), the squared norm of
+/// each one's coordinates, its donor and (when asked for) its section, in
+/// the order of `member_unit`.
+pub(super) struct GatheredMembers {
+    pub coordinates: Vec<f32>,
+    pub squared_norm: Vec<f32>,
+    pub donor: Vec<u32>,
+    pub section: Option<Vec<u32>>,
+}
+
+/// Gather the members `member_unit` from `states` (and each one's section
+/// from `section_index_of_unit`, when given): the CPU path's sets of a gene
+/// and the device path's sets of every anchor (`batched_contrast_fit`).
+pub(super) fn gather_members(
+    member_unit: &[u32],
+    states: &UnitStates,
+    section_index_of_unit: Option<&[usize]>,
+) -> GatheredMembers {
+    let width = states.coordinates_per_unit;
+    let mut coordinates = Vec::with_capacity(member_unit.len() * width);
+    let mut squared_norm = Vec::with_capacity(member_unit.len());
+    for &unit in member_unit {
+        let z = states.coordinates_of(unit);
+        coordinates.extend_from_slice(z);
+        squared_norm.push(z.iter().map(|x| x * x).sum());
+    }
+    let unit_index = |table: &[usize]| -> Vec<u32> {
+        member_unit
+            .iter()
+            .map(|&u| table[u as usize] as u32)
+            .collect()
+    };
+    GatheredMembers {
+        coordinates,
+        squared_norm,
+        donor: unit_index(states.donor_index_of_unit),
+        section: section_index_of_unit.map(unit_index),
+    }
+}
+
+/// A fit's step, 1 / its curvature bound, and its step on the summed
+/// gradient, step / its total kept activity (0 when it keeps none): the
+/// CPU path's and the device path's.
+#[derive(Clone, Copy)]
+pub(super) struct FitScale {
+    pub step: f32,
+    pub gradient_step: f32,
+}
+
+impl FitScale {
+    /// From [`MembersOfSets::kept_activity_and_bound`]'s total and bound.
+    pub fn of(total_activity: f64, curvature_bound: f32) -> Self {
+        let step = curvature_bound.recip();
+        Self {
+            step,
+            gradient_step: if total_activity > 0.0 {
+                (f64::from(step) / total_activity) as f32
+            } else {
+                0.0
+            },
+        }
+    }
+}
+
+/// A gene's set members as a fit's step reads them, `[sets × members]`
+/// each: activity, squared norm of the state coordinates and, for refits
+/// that leave a section out, section. The device path
+/// (`batched_contrast_fit`) takes its steps from here too.
+pub(super) struct MembersOfSets<'a> {
+    pub activity: &'a [f32],
+    pub squared_norm: &'a [f32],
+    pub section: Option<&'a [u32]>,
+    pub members_per_set: usize,
+}
+
+impl MembersOfSets<'_> {
     /// Whether a fit leaving out section `left_out` keeps member `m`.
     fn keeps(&self, left_out: Option<u32>, m: usize) -> bool {
-        match (left_out, &self.section) {
+        match (left_out, self.section) {
             (None, _) => true,
             (Some(s), Some(section)) => section[m] != s,
             (Some(_), None) => panic!("a fit leaving a section out needs the sections gathered"),
@@ -98,7 +176,7 @@ impl GatheredSets {
     /// `left_out` (0 for a set it drops), their total, and the curvature
     /// bound `Σ_sets a_s · max_{kept m in s} ‖z_m‖² / Σ_sets a_s` (at least
     /// 1e-6).
-    pub(super) fn kept_activity_and_bound(&self, left_out: Option<u32>) -> (Vec<f32>, f64, f32) {
+    pub fn kept_activity_and_bound(&self, left_out: Option<u32>) -> (Vec<f32>, f64, f32) {
         let members = self.members_per_set;
         let keeps = |m: usize| self.keeps(left_out, m);
         let mut set_activity = vec![0f32; self.number_of_sets()];
@@ -117,18 +195,12 @@ impl GatheredSets {
                 weighted_bound += f64::from(*a) * f64::from(largest);
             }
         }
-        // (The batched fit clamps its empty case the same way:
-        // `batched_contrast_fit`.)
         let bound = if total > 0.0 {
             (weighted_bound / total) as f32
         } else {
             0.0
         };
         (set_activity, total, bound.max(1e-6))
-    }
-
-    fn coordinates_of(&self, member: usize) -> &[f32] {
-        &self.coordinates[member * self.width..(member + 1) * self.width]
     }
 }
 
@@ -195,22 +267,23 @@ pub fn fit_together(
     settings: &ContrastFitSettings,
 ) -> Vec<FitOfGene> {
     let (width, members) = (g.width, g.members_per_set);
-    let sets = g.number_of_sets();
+    let kept_members = g.members();
+    let sets = kept_members.number_of_sets();
     let mut fits: Vec<Running> = specs
         .into_iter()
         .map(|spec| {
             let left_out = spec.left_out;
-            let (set_activity, total, curvature_bound) = g.kept_activity_and_bound(left_out);
-            let step = curvature_bound.recip();
+            let (set_activity, total, curvature_bound) =
+                kept_members.kept_activity_and_bound(left_out);
+            let FitScale {
+                step,
+                gradient_step,
+            } = FitScale::of(total, curvature_bound);
             Running {
                 left_out,
                 set_activity,
                 step,
-                gradient_step: if total > 0.0 {
-                    (f64::from(step) / total) as f32
-                } else {
-                    0.0
-                },
+                gradient_step,
                 threshold: step * settings.group_lasso_penalty,
                 extrapolated: spec.start.clone(),
                 gradient: vec![0f32; spec.start.len()],
@@ -241,7 +314,7 @@ pub fn fit_together(
                 }
                 for (j, w) in weights.iter_mut().enumerate() {
                     let m = first + j;
-                    *w = if g.keeps(f.left_out, m) {
+                    *w = if kept_members.keeps(f.left_out, m) {
                         let d = g.donor[m] as usize;
                         dot(
                             &f.extrapolated[d * width..(d + 1) * width],
@@ -259,11 +332,12 @@ pub fn fit_together(
                 }
                 let activity_per_partition = set_activity / partition;
                 for (j, &e) in weights.iter().enumerate() {
-                    // a left-out member (P(m) = 0 exactly) adds nothing
-                    if e == 0.0 {
+                    let m = first + j;
+                    // a left-out member adds nothing; a kept one whose P(m)
+                    // underflows to 0 still adds −activity(m) · z_m
+                    if !kept_members.keeps(f.left_out, m) {
                         continue;
                     }
-                    let m = first + j;
                     // d loss / d score(m) = set activity · P(m) − activity(m)
                     let weight = activity_per_partition * e - g.activity[m];
                     let d = g.donor[m] as usize;

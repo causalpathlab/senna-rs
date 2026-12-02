@@ -41,6 +41,7 @@
 
 mod batched_contrast_fit;
 mod contrast_fit;
+mod contrast_gradient_op;
 mod fit_genes;
 mod gathered_fit;
 mod inputs;
@@ -357,7 +358,9 @@ pub fn run_donor_deviation(args: &DonorDeviationArgs) -> anyhow::Result<()> {
 }
 
 /// Every gene's full fit and batch jackknife, on CPU threads or in blocks of
-/// genes on a device.
+/// genes on a CUDA device. Metal has no kernel for this fit, and a run the
+/// CUDA kernel cannot take is refused by it; both fit on CPU threads, with a
+/// warning.
 fn fit_all_genes(
     args: &DonorDeviationArgs,
     nonzero_samples_of_gene: &[Vec<(u32, f32)>],
@@ -366,39 +369,49 @@ fn fit_all_genes(
     sample_states: &UnitStates,
     settings: &ContrastFitSettings,
 ) -> anyhow::Result<Vec<fit_genes::FittedGene>> {
-    Ok(match args.compute.device {
-        ComputeDevice::Cpu => fit_genes::fit_genes_on_cpu_threads(
+    let on_cpu_threads = || {
+        fit_genes::fit_genes_on_cpu_threads(
             nonzero_samples_of_gene,
             activity_inputs,
             anchor_samples,
             sample_states,
             settings,
+        )
+    };
+    let layout = contrast_gradient_op::KernelLayout::GPU;
+    let cannot_fit_on_device = match args.compute.device {
+        ComputeDevice::Cpu => return Ok(on_cpu_threads()),
+        ComputeDevice::Metal => Some("no metal kernel for the per-gene fits".to_string()),
+        ComputeDevice::Cuda => layout.cannot_fit(
+            activity_inputs.matched.members_per_set(),
+            sample_states.number_of_donors,
+            sample_states.coordinates_per_unit,
         ),
-        ComputeDevice::Cuda | ComputeDevice::Metal => {
-            let device = args.compute.to_device()?;
-            let sections = activity_inputs.sections;
-            let shared = batched_contrast_fit::SharedContrastTensors::new(
-                anchor_samples,
-                activity_inputs.matched,
-                sample_states,
-                &sections.section_index_of_unit,
-                sections.section_names.len(),
-                &device,
-            )?;
-            let genes_per_block = fit_genes::genes_per_block(&shared, args.gpu_mem_fraction);
-            info!(
-                "On {}: {genes_per_block} genes per block",
-                args.compute.device
-            );
-            fit_genes::fit_genes_in_blocks(
-                nonzero_samples_of_gene,
-                activity_inputs,
-                &shared,
-                settings,
-                genes_per_block,
-            )?
-        }
-    })
+    };
+    if let Some(reason) = cannot_fit_on_device {
+        warn!(
+            "--device {}: {reason}; fitting on cpu threads",
+            args.compute.device
+        );
+        return Ok(on_cpu_threads());
+    }
+    let sections = activity_inputs.sections;
+    let sets = batched_contrast_fit::SetsOnDevice::new(
+        anchor_samples,
+        activity_inputs.matched,
+        sample_states,
+        &sections.section_index_of_unit,
+        sections.section_names.len(),
+        layout,
+        &args.compute.to_device()?,
+    )?;
+    fit_genes::fit_genes_on_device(
+        nonzero_samples_of_gene,
+        activity_inputs,
+        &sets,
+        settings,
+        args.gpu_mem_fraction,
+    )
 }
 
 fn median_cells(cells_in_sample: &[usize]) -> usize {
