@@ -336,11 +336,16 @@ fn a_gene_gained_by_one_donor_in_one_state_deviates_in_that_donor_only() {
     assert!(deviation[2 * 2 + 1] > 0.0);
 }
 
-/// The two planted genes on the line, fitted with their section jackknife
-/// by the rayon path and by the batched candle path on the CPU device.
+/// Genes on the line, fitted with their section jackknife by the rayon
+/// path and by the batched path on the CPU device (the kernel's reference
+/// arithmetic): the two planted genes, one held only in section 0 (its
+/// refit without it keeps no activity) and one with none. Once with the
+/// GPU's kernel layout, once with a tiny one, so a gene's sets span several
+/// thread blocks and its refits several launches.
 #[test]
-fn batched_candle_fit_agrees_with_the_cpu_fit_and_its_jackknife() {
-    use super::batched_contrast_fit::{fit_block_of_genes, SharedContrastTensors};
+fn batched_fit_agrees_with_the_cpu_fit_and_its_jackknife() {
+    use super::batched_contrast_fit::{fit_block_of_genes, SetsOnDevice};
+    use super::contrast_gradient_op::KernelLayout;
     use legume_numeric::candle::candle_core::Device;
     let (coordinates, donors, state) = units_on_a_line(3, 20);
     let matched = matched_at_same_state(3, 20);
@@ -362,44 +367,69 @@ fn batched_candle_fit_agrees_with_the_cpu_fit_and_its_jackknife() {
         .zip(&donors)
         .map(|(&s, &d)| if d == 2 && s > 0.5 { 40.0 } else { 5.0 })
         .collect();
+    let in_section_0: Vec<f32> = sections
+        .iter()
+        .zip(&state)
+        .map(|(&section, &s)| if section == 0 { 5.0 + 20.0 * s } else { 0.0 })
+        .collect();
+    let genes = [shared_alike, gained_by_donor_2, in_section_0, vec![0.0; 60]];
     let anchors: Vec<u32> = (0..60).collect();
-    let shared =
-        SharedContrastTensors::new(&anchors, &matched, &states, &sections, 6, &Device::Cpu)
-            .unwrap();
-    let genes = [shared_alike, gained_by_donor_2];
-    let member_activity: Vec<Vec<f32>> = genes
+    let cpu: Vec<_> = genes
         .iter()
         .map(|activity| {
-            shared
-                .member_unit
-                .iter()
-                .map(|&p| activity[p as usize])
-                .collect()
+            let sets = contrast_sets_of_gene(activity, &anchors, &matched);
+            let full = fit_deviation_of_gene(&sets, &states, None, None, &settings).deviation;
+            let refits = super::section_jackknife::deviation_without_each_section(
+                &full, &sets, &states, &sections, 6, &settings,
+            );
+            (full, refits)
         })
         .collect();
-    let batched = fit_block_of_genes(&shared, &member_activity, &settings).unwrap();
-    assert!(
-        batched[0].deviation.iter().all(|&c| c == 0.0),
-        "shared alike: {:?}",
-        batched[0].deviation
-    );
-    assert!(row_norm(&batched[1].deviation, 2) > 1.0);
-    assert_eq!(row_norm(&batched[1].deviation, 0), 0.0);
-    for (activity, fit) in genes.iter().zip(&batched) {
-        let sets = contrast_sets_of_gene(activity, &anchors, &matched);
-        let deviation = fit_deviation_of_gene(&sets, &states, None, None, &settings).deviation;
-        let refits = super::section_jackknife::deviation_without_each_section(
-            &deviation, &sets, &states, &sections, 6, &settings,
-        );
-        let close = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3);
+    let tiny = KernelLayout {
+        threads: 4,
+        passes_per_chunk: 1,
+        max_fits_per_launch: 2,
+    };
+    for layout in [KernelLayout::GPU, tiny] {
+        let sets = SetsOnDevice::new(
+            &anchors,
+            &matched,
+            &states,
+            &sections,
+            6,
+            layout,
+            &Device::Cpu,
+        )
+        .unwrap();
+        let rows: Vec<_> = genes
+            .iter()
+            .map(|activity| sets.rows_of_gene(contrast_sets_of_gene(activity, &anchors, &matched)))
+            .collect();
+        let batched = fit_block_of_genes(&sets, &rows, &settings).unwrap();
         assert!(
-            close(&fit.deviation, &deviation),
-            "{:?} vs {deviation:?}",
-            fit.deviation
+            batched[0].deviation.iter().all(|&c| c == 0.0),
+            "shared alike: {:?}",
+            batched[0].deviation
         );
-        assert_eq!(fit.deviation_without_section.len(), 6);
-        for (b, c) in fit.deviation_without_section.iter().zip(&refits) {
-            assert!(close(b, &c.deviation), "refit {b:?} vs {:?}", c.deviation);
+        assert!(row_norm(&batched[1].deviation, 2) > 1.0);
+        assert_eq!(row_norm(&batched[1].deviation, 0), 0.0);
+        assert!(batched[3].deviation.iter().all(|&c| c == 0.0));
+        // without section 0 the third gene keeps nothing: 0, as on the cpu
+        assert!(batched[2].deviation_without_section[0]
+            .iter()
+            .all(|&c| c == 0.0));
+        let close = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3);
+        for (fit, (full, refits)) in batched.iter().zip(&cpu) {
+            assert!(
+                close(&fit.deviation, full),
+                "{:?} vs {full:?}",
+                fit.deviation
+            );
+            assert_eq!(fit.deviation_without_section.len(), 6);
+            for (b, c) in fit.deviation_without_section.iter().zip(refits) {
+                assert!(close(b, &c.deviation), "refit {b:?} vs {:?}", c.deviation);
+            }
+            assert_eq!(fit.fits_at_iteration_cap, 0);
         }
     }
 }
@@ -609,7 +639,9 @@ fn the_weighted_curvature_bound_covers_the_loss_s_hessian() {
             .iter()
             .copied()
             .fold(f64::NEG_INFINITY, f64::max);
-        let (_, _, bound) = gathered.kept_activity_and_bound(left_out.map(|s| s as u32));
+        let (_, _, bound) = gathered
+            .members()
+            .kept_activity_and_bound(left_out.map(|s| s as u32));
         assert!(
             f64::from(bound) >= top - 1e-3,
             "bound {bound} below the Hessian's top eigenvalue {top}"
