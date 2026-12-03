@@ -5,7 +5,7 @@
 //! goes through a hosted run with the client lost instead of detached, and
 //! checks `--no-detach`.
 
-#![cfg(all(unix, feature = "view"))]
+#![cfg(all(target_os = "linux", feature = "view"))]
 
 use legume_tui::testing::{alive, Private, Term};
 use legume_tui::Size;
@@ -33,7 +33,6 @@ fn term(dir: &Private, args: &[&str], env: &[(&str, &str)]) -> Term {
 }
 
 /// A process's parent and session, as `/proc` has them.
-#[cfg(target_os = "linux")]
 fn parent_and_session(pid: u32) -> (u32, u32) {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
     // After the command's name in parentheses: state, parent, group, session.
@@ -43,7 +42,6 @@ fn parent_and_session(pid: u32) -> (u32, u32) {
 }
 
 /// One variable of a running process's environment.
-#[cfg(target_os = "linux")]
 fn environ_of(pid: u32, key: &str) -> Option<String> {
     let all = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
     all.split(|b| *b == 0)
@@ -52,7 +50,6 @@ fn environ_of(pid: u32, key: &str) -> Option<String> {
 }
 
 /// The size of the terminal a running process reads from.
-#[cfg(target_os = "linux")]
 fn winsize_of(pid: u32) -> rustix::termios::Winsize {
     let tty = rustix::fs::open(
         format!("/proc/{pid}/fd/0"),
@@ -65,7 +62,6 @@ fn winsize_of(pid: u32) -> rustix::termios::Winsize {
 
 /// The whole life of a hosted `senna run` in an empty folder, its client
 /// lost rather than detached: run with `cargo test -- --ignored`.
-#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "end to end smoke test; cargo test -- --ignored"]
 fn smoke_hosted_run_survives_a_lost_client() {
